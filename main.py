@@ -842,7 +842,7 @@ def sync_premiere(sp: spotipy.Spotify, yandex: YandexClient, store: SyncStore) -
         return
 
     store.save_playlist(PREMIERE, playlist_id, uris)
-    logger.info("✅ Премьера updated: %d of %d tracks → "
+    logger.info("Премьера updated: %d of %d tracks → "
                 "https://open.spotify.com/playlist/%s",
                 len(uris), len(track_ids), playlist_id)
 
