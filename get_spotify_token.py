@@ -15,7 +15,12 @@ import json
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 
-SCOPE = "user-library-read user-library-modify"
+# Both playlist scopes are needed for "Премьера": the playlist is created as
+# private, but editing it takes the -public scope if it is ever made public.
+SCOPE = (
+    "user-library-read user-library-modify "
+    "playlist-modify-private playlist-modify-public"
+)
 REDIRECT_URI = "http://127.0.0.1:8888/callback"
 
 client_id = os.environ.get("SPOTIFY_CLIENT_ID")

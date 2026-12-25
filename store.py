@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 # Sync directions.
 SP_TO_YA = "sp2ya"
 YA_TO_SP = "ya2sp"
+# Yandex's weekly "Премьера" playlist → a Spotify playlist. Kept apart from
+# YA_TO_SP, where "synced" means the track has been liked.
+PREMIERE = "premiere"
 
 # Outcomes.
 STATUS_SYNCED = "synced"
@@ -54,6 +57,12 @@ CREATE TABLE IF NOT EXISTS sync_state (
     PRIMARY KEY (direction, key)
 );
 CREATE INDEX IF NOT EXISTS idx_sync_state_status ON sync_state (direction, status);
+CREATE TABLE IF NOT EXISTS mirrored_playlist (
+    name       TEXT PRIMARY KEY,
+    spotify_id TEXT NOT NULL,
+    uris       TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -90,7 +99,9 @@ class SyncStore:
         )
         return cur.fetchone()
 
-    def should_attempt(self, direction: str, key: str) -> bool:
+    def should_attempt(self, direction: str, key: str, *,
+                       retry_after: timedelta = timedelta(days=NOT_FOUND_RETRY_DAYS),
+                       max_attempts: int = NOT_FOUND_MAX_ATTEMPTS) -> bool:
         """
         Whether this track is worth looking up on this run.
 
@@ -107,13 +118,13 @@ class SyncStore:
         if row["status"] == STATUS_ERROR:
             return True
 
-        if row["attempts"] >= NOT_FOUND_MAX_ATTEMPTS:
+        if row["attempts"] >= max_attempts:
             return False
         try:
             last = datetime.fromisoformat(row["last_attempt"])
         except (TypeError, ValueError):
             return True
-        return datetime.now(timezone.utc) - last >= timedelta(days=NOT_FOUND_RETRY_DAYS)
+        return datetime.now(timezone.utc) - last >= retry_after
 
     def counts(self, direction: Optional[str] = None) -> dict[str, int]:
         """Row counts per status, for logging a summary."""
@@ -170,6 +181,29 @@ class SyncStore:
     def mark_error(self, direction: str, key: str, detail: str) -> None:
         """Record a transient failure. Never blocks a later retry."""
         self._upsert(direction, key, STATUS_ERROR, detail=detail[:500])
+
+    # -- mirrored playlists ----------------------------------------------
+
+    def get_playlist(self, name: str) -> Optional[tuple[str, list[str]]]:
+        """The Spotify playlist id and the track URIs last written to it."""
+        row = self._db.execute(
+            "SELECT spotify_id, uris FROM mirrored_playlist WHERE name = ?", (name,)
+        ).fetchone()
+        return (row["spotify_id"], row["uris"].split()) if row else None
+
+    def save_playlist(self, name: str, spotify_id: str, uris: Iterable[str]) -> None:
+        self._db.execute(
+            """
+            INSERT INTO mirrored_playlist (name, spotify_id, uris, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                spotify_id = excluded.spotify_id,
+                uris       = excluded.uris,
+                updated_at = excluded.updated_at
+            """,
+            (name, spotify_id, " ".join(uris), _now()),
+        )
+        self._db.commit()
 
     # -- migration -------------------------------------------------------
 
