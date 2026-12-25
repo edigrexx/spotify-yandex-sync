@@ -6,6 +6,9 @@ Daemon that syncs liked tracks bidirectionally between Spotify and Yandex Music.
 Direction 1: Spotify liked tracks → Yandex Music likes
 Direction 2: Yandex Music liked tracks → Spotify liked tracks
 
+It also mirrors Yandex's weekly personal playlist "Премьера" into a Spotify
+playlist, replacing the contents whenever Yandex publishes a new edition.
+
 State lives in a SQLite database (see store.py) that records, per direction and
 per track, whether it was synced, not found, or failed transiently — so a
 momentary API error no longer retires a track permanently.
@@ -27,6 +30,10 @@ Optional environment variables:
     YANDEX_PROXY_URL        — Route Yandex API calls through a proxy. Needed only
                               if the host's IP is geo-blocked (HTTP 451).
     YANDEX_TIMEOUT          — Seconds per Yandex API call (default: 30)
+    PREMIERE_ENABLED        — Set to 0 to stop mirroring "Премьера" (default: 1)
+    PREMIERE_PLAYLIST_ID    — Write "Премьера" into this existing Spotify playlist
+                              (ID or link) instead of one created automatically.
+                              Its current contents are replaced.
 """
 
 from __future__ import annotations
@@ -34,7 +41,9 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Sequence
 
 import requests as http_client
@@ -45,7 +54,7 @@ from yandex_music.utils.request import Request as YandexRequest
 
 import matching
 from matching import TrackMeta
-from store import SP_TO_YA, YA_TO_SP, SyncStore
+from store import PREMIERE, SP_TO_YA, YA_TO_SP, SyncStore
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -92,6 +101,24 @@ YANDEX_TIMEOUT: int = _env_int("YANDEX_TIMEOUT", 30)
 
 SEARCH_CANDIDATES: int = 10          # results to score per query
 MAX_QUERY_VARIANTS: int = 3          # query rewrites to try before giving up
+
+PREMIERE_ENABLED: bool = (
+    os.environ.get("PREMIERE_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+)
+# Accepts a bare id, a spotify:playlist: URI or an open.spotify.com link.
+PREMIERE_PLAYLIST_ID: str = re.split(
+    r"[/:]", os.environ.get("PREMIERE_PLAYLIST_ID", "").strip().split("?")[0]
+)[-1]
+PREMIERE_PLAYLIST_NAME = "Премьера"
+PREMIERE_YANDEX_TYPE = "recentTracks"   # Yandex's internal name for "Премьера"
+# These are brand-new releases, so one that is missing from Spotify on Friday
+# often turns up a day or two later. The playlist only lives for a week.
+PREMIERE_RETRY_AFTER = timedelta(hours=12)
+PREMIERE_MAX_ATTEMPTS: int = 14
+
+SPOTIFY_PLAYLIST_BATCH: int = 100    # Spotify API max items per playlist write
+# A new edition means a burst of searches; pace them to stay off the rate limit.
+SPOTIFY_REQUEST_DELAY: float = 0.5
 
 SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
 
@@ -154,6 +181,12 @@ def _get_spotify_access_token() -> str:
         logger.warning(
             "Spotify: token is missing the 'user-library-modify' scope — "
             "Yandex→Spotify likes will fail. Re-run get_spotify_token.py."
+        )
+    if PREMIERE_ENABLED and "playlist-modify-private" not in scope:
+        logger.warning(
+            "Spotify: token is missing the playlist scopes — the 'Премьера' "
+            "playlist cannot be written. Re-run get_spotify_token.py and update "
+            "SPOTIFY_REFRESH_TOKEN, or set PREMIERE_ENABLED=0."
         )
     return token_data["access_token"]
 
@@ -633,6 +666,188 @@ def sync_yandex_to_spotify(sp: spotipy.Spotify, yandex: YandexClient,
 
 
 # ---------------------------------------------------------------------------
+# Weekly "Премьера" playlist
+# ---------------------------------------------------------------------------
+
+def _yandex_get(yandex: YandexClient, path: str) -> dict:
+    time.sleep(YANDEX_REQUEST_DELAY)
+    return yandex.request.get(f"{yandex.base_url}/{path}") or {}
+
+
+def get_premiere_track_ids(yandex: YandexClient) -> list[str]:
+    """
+    Fetch the track ids of the current "Премьера" edition, in playlist order.
+
+    Tries the dedicated endpoint first, then /feed, which carries all the
+    generated playlists at once. Works on the raw JSON because yandex-music 2.x
+    has no wrapper for the former, and its playlist models raise on any missing
+    field although only the ids matter here.
+    """
+    playlist: Optional[dict] = None
+    try:
+        playlist = _yandex_get(
+            yandex, f"playlists/personal/{PREMIERE_YANDEX_TYPE}"
+        ).get("data")
+    except Exception as exc:  # noqa: BLE001
+        logger.info("Yandex: direct 'Премьера' lookup failed (%s), trying the feed.", exc)
+
+    if not playlist:
+        generated = _yandex_get(yandex, "feed").get("generated_playlists") or []
+        by_type = {g.get("type"): g.get("data") for g in generated}
+        playlist = by_type.get(PREMIERE_YANDEX_TYPE)
+        if not playlist:
+            raise LookupError(
+                f"Yandex returned no '{PREMIERE_YANDEX_TYPE}' playlist "
+                f"(available: {', '.join(sorted(map(str, by_type))) or 'none'})"
+            )
+
+    tracks = playlist.get("tracks") or []
+    # Both endpoints may embed only a preview of the track list.
+    if not tracks or len(tracks) < (playlist.get("track_count") or 0):
+        owner = playlist["owner"]["uid"]
+        tracks = _yandex_get(
+            yandex, f"users/{owner}/playlists/{playlist['kind']}"
+        ).get("tracks") or []
+
+    # Ids look like 123 or "123:456" (track:album).
+    ids = (str(track["id"]).split(":")[0] for track in tracks if track.get("id"))
+    return list(dict.fromkeys(ids))
+
+
+def _search_spotify_paced(sp: spotipy.Spotify, query: str) -> list[TrackMeta]:
+    time.sleep(SPOTIFY_REQUEST_DELAY)
+    return search_spotify_candidates(sp, query)
+
+
+def match_premiere_tracks(sp: spotipy.Spotify, yandex: YandexClient, store: SyncStore,
+                          track_ids: Sequence[str]) -> int:
+    """
+    Look up the tracks that have no Spotify match yet and record the results.
+
+    Returns how many could not be looked up because of an error, as opposed to
+    being genuinely absent from Spotify.
+    """
+    pending = [
+        tid for tid in track_ids
+        if store.should_attempt(PREMIERE, tid, retry_after=PREMIERE_RETRY_AFTER,
+                                max_attempts=PREMIERE_MAX_ATTEMPTS)
+    ]
+    if not pending:
+        return 0
+
+    logger.info("Премьера: %d track(s) to look up on Spotify.", len(pending))
+    unresolved = len(pending)
+
+    for track in fetch_yandex_tracks(yandex, pending):
+        source = _yandex_track_to_meta(track)
+        if source is None:
+            continue
+        yandex_id = str(track.id)
+
+        try:
+            match, value, best_seen = find_match(
+                source, lambda q: _search_spotify_paced(sp, q), MATCH_THRESHOLD
+            )
+        except Exception as exc:  # noqa: BLE001
+            store.mark_error(PREMIERE, yandex_id, str(exc))
+            continue
+
+        unresolved -= 1
+        if match is None:
+            logger.info("NOT FOUND on Spotify: %r (best candidate scored %.2f)",
+                        source.label(), best_seen)
+            store.mark_not_found(PREMIERE, yandex_id, best_score=best_seen)
+        else:
+            store.mark_synced(PREMIERE, yandex_id, src_id=yandex_id,
+                              dst_id=match.source_id, score=value)
+    return unresolved
+
+
+def write_spotify_playlist(sp: spotipy.Spotify, playlist_id: str,
+                           uris: Sequence[str], description: str) -> None:
+    """
+    Replace a playlist's contents and description.
+
+    Goes through spotipy's raw helpers because the pinned version still writes
+    to /playlists/{id}/tracks, which Spotify replaced with /items in 2026.
+    """
+    path = f"playlists/{playlist_id}/items"
+    # PUT drops whatever was there; anything past the first batch is appended.
+    sp._put(path, payload={"uris": list(uris[:SPOTIFY_PLAYLIST_BATCH])})
+    for start in range(SPOTIFY_PLAYLIST_BATCH, len(uris), SPOTIFY_PLAYLIST_BATCH):
+        sp._post(path, payload={"uris": list(uris[start:start + SPOTIFY_PLAYLIST_BATCH])})
+
+    try:
+        sp._put(f"playlists/{playlist_id}", payload={"description": description})
+    except Exception as exc:  # noqa: BLE001
+        # Cosmetic only: the tracks are already in place.
+        logger.warning("Could not update the playlist description: %s", exc)
+
+
+def sync_premiere(sp: spotipy.Spotify, yandex: YandexClient, store: SyncStore) -> None:
+    """
+    Mirror Yandex's weekly "Премьера" playlist into a Spotify playlist.
+
+    Runs on every pass rather than on a Friday timer: a new edition is noticed
+    because the track list changed, so nothing depends on the exact moment
+    Yandex publishes it or on the daemon being up at that moment. Matches are
+    remembered, so between editions this costs a request or two to Yandex and
+    none to Spotify.
+    """
+    logger.info("— Mirroring 'Премьера' → Spotify playlist …")
+
+    try:
+        track_ids = get_premiere_track_ids(yandex)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Failed to fetch 'Премьера' from Yandex: %s", exc)
+        return
+    if not track_ids:
+        logger.warning("Премьера: Yandex returned an empty playlist, keeping the old one.")
+        return
+
+    errors = match_premiere_tracks(sp, yandex, store, track_ids)
+
+    rows = [store.get(PREMIERE, tid) for tid in track_ids]
+    uris = list(dict.fromkeys(
+        f"spotify:track:{row['dst_id']}" for row in rows if row and row["dst_id"]
+    ))
+    # More failures than matches means an outage, not a new edition. Keep last
+    # week's playlist rather than replacing it with a handful of tracks.
+    if not uris or errors > len(uris):
+        logger.warning("Премьера: only %d of %d tracks matched (%d errors), "
+                       "keeping the old playlist.", len(uris), len(track_ids), errors)
+        return
+
+    saved_id, saved_uris = store.get_playlist(PREMIERE) or (None, [])
+    playlist_id = PREMIERE_PLAYLIST_ID or saved_id
+    if playlist_id == saved_id and uris == saved_uris:
+        logger.info("Премьера: no changes (%d tracks).", len(uris))
+        return
+
+    today = datetime.now(timezone.utc).strftime("%d.%m.%Y")
+    description = (f"Премьера из Яндекс Музыки. Обновлено {today}, "
+                   f"найдено {len(uris)} из {len(track_ids)}.")
+    try:
+        if not playlist_id:
+            playlist_id = sp._post("me/playlists", payload={
+                "name": PREMIERE_PLAYLIST_NAME, "public": False, "description": description,
+            })["id"]
+            # Remember it before writing: if the write fails, the next run must
+            # reuse this playlist instead of creating another.
+            store.save_playlist(PREMIERE, playlist_id, [])
+            logger.info("Премьера: created Spotify playlist %s.", playlist_id)
+        write_spotify_playlist(sp, playlist_id, uris, description)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Failed to write the 'Премьера' playlist: %s", exc)
+        return
+
+    store.save_playlist(PREMIERE, playlist_id, uris)
+    logger.info("Премьера updated: %d of %d tracks → "
+                "https://open.spotify.com/playlist/%s",
+                len(uris), len(track_ids), playlist_id)
+
+
+# ---------------------------------------------------------------------------
 # Bootstrap
 # ---------------------------------------------------------------------------
 
@@ -679,7 +894,7 @@ def bootstrap(sp: spotipy.Spotify, yandex: YandexClient, store: SyncStore) -> No
 # ---------------------------------------------------------------------------
 
 def sync_job() -> None:
-    """One full bidirectional synchronisation pass."""
+    """One full pass: likes in both directions, then the weekly playlist."""
     logger.info("=" * 60)
     logger.info("Starting sync job …")
     logger.info("=" * 60)
@@ -696,6 +911,8 @@ def sync_job() -> None:
             bootstrap(sp, yandex, store)
             sync_spotify_to_yandex(sp, yandex, store)
             sync_yandex_to_spotify(sp, yandex, store)
+            if PREMIERE_ENABLED:
+                sync_premiere(sp, yandex, store)
             logger.info("State: Spotify→Yandex %s | Yandex→Spotify %s",
                         store.counts(SP_TO_YA), store.counts(YA_TO_SP))
     except Exception as exc:  # noqa: BLE001
